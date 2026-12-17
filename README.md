@@ -43,3 +43,7 @@ powershell -ExecutionPolicy Bypass -Scope Process -File .\winget-helper.ps1
 - Update prompts are now consolidated into a single confirmation.
 - "Check for updates" starts updating on accept. If you decline, it offers to quit (Enter = quit) or return to the menu.
 - No update prompt is shown when nothing is upgradable.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
