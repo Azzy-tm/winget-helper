@@ -2,6 +2,8 @@
 
 An interactive PowerShell menu for managing Windows app updates and pins with [winget](https://learn.microsoft.com/windows/package-manager/winget/).
 
+![winget-helper menu](docs/menu.png)
+
 ## Features
 
 - **Check for updates** lists upgradable packages. If any are found, it asks once whether to update all of them. If you decline, it asks whether to quit (Enter = quit) or go back to the menu.
