@@ -176,7 +176,7 @@ function Invoke-UpdateCheck {
         return $false
     }
 
-    Write-Host 'Note: this accepts all package licence agreements automatically.' -ForegroundColor Yellow
+    Write-Host 'Note: this accepts all package license agreements automatically.' -ForegroundColor Yellow
     if ((Read-Host 'Update all now? [Y/n]') -notmatch '^[nN]') {
         Start-UpdateAll -SkipConfirm
         return $false
@@ -190,7 +190,7 @@ function Invoke-UpdateCheck {
 function Start-UpdateAll {
     param([switch]$SkipConfirm)
     if (-not $SkipConfirm) {
-        Write-Host 'Note: this accepts all package licence agreements automatically.' -ForegroundColor Yellow
+        Write-Host 'Note: this accepts all package license agreements automatically.' -ForegroundColor Yellow
         if ((Read-Host 'Update ALL upgradable packages? [Y/n]') -match '^[nN]') { return }
     }
 

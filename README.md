@@ -35,7 +35,7 @@ powershell -ExecutionPolicy Bypass -Scope Process -File .\winget-helper.ps1
 
 ## Notes
 
-- Updating all accepts every package licence agreement automatically (`--accept-package-agreements`). A notice is shown before you confirm.
+- Updating all accepts every package license agreement automatically (`--accept-package-agreements`). A notice is shown before you confirm.
 - Update detection reads winget's table output and ignores the "N upgrades available." footer, so it may need tweaking on non-English winget.
 
 ## Changelog
