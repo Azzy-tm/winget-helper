@@ -16,7 +16,38 @@ $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 
 $script:PinSupported = $null
+$script:KeepScreen = $false   # set by update actions so their output stays visible
+$script:SessionLog = [System.Collections.Generic.List[string]]::new()
 $IdPattern = '^[A-Za-z0-9][A-Za-z0-9._+-]*$'   # no leading '-', no spaces/shell chars
+
+# ---------------------------------------------------------------------
+# EXCEPTION LIST - apps that update themselves, so winget skips them.
+#
+# NOTES FOR ANYONE EDITING THIS SCRIPT
+#  - Menu options 9 and 10 REWRITE this script file to save the list.
+#    Everything between the BEGIN EXCEPTIONS / END EXCEPTIONS marker lines
+#    is replaced automatically, so do not put other code or comments there.
+#  - Do not delete or rename the two marker lines. If they are missing,
+#    changes are kept for the current session only (a warning is shown).
+#  - You can still edit the entries by hand. Keep the format:
+#        'Publisher.App' = 'note shown to the user'
+#    Use '' (two single quotes) for an apostrophe inside a note.
+#  - Saving needs write access to this file. In a read-only or protected
+#    folder, saving fails and a message is shown.
+#  - Run with -File (see .NOTES). The script uses $PSCommandPath to find
+#    itself, which is empty when pasted into a console or dot-sourced; then
+#    changes last only for that session.
+#  - The file is saved as UTF-8 with BOM (needed for Windows PowerShell 5.1)
+#    and keeps its existing line endings (CRLF or LF).
+#  - If the file is synced (OneDrive, Git, etc.) or open in an editor,
+#    reload it after using options 9 or 10 so you don't overwrite the change.
+# ---------------------------------------------------------------------
+# BEGIN EXCEPTIONS
+$SelfUpdating = [ordered]@{
+    'EpicGames.EpicGamesLauncher' = 'updates automatically when the launcher is started'
+    'Microsoft.Edge' = 'updates automatically, or manually via Settings > About Microsoft Edge (edge://settings/help)'
+}
+# END EXCEPTIONS
 
 # ---------- helpers ----------------------------------------------------
 
@@ -139,7 +170,8 @@ function Read-ManualId {
 # ---------- menu actions ----------------------------------------------
 
 function Show-Header {
-    Clear-Host
+    if (-not $script:KeepScreen) { Clear-Host }   # keep update output on screen
+    $script:KeepScreen = $false
     Write-Host '=== winget helper ===' -ForegroundColor Cyan
     Write-Host ' 1. Check for updates'
     Write-Host ' 2. Update all'
@@ -147,14 +179,18 @@ function Show-Header {
     Write-Host ' 4. View pin list'
     Write-Host ' 5. Add to pin list'
     Write-Host ' 6. Remove from pin list'
+    Write-Host ' 7. View updates run this session'
+    Write-Host ' 8. View exception list'
+    Write-Host ' 9. Add to exception list'
+    Write-Host '10. Remove from exception list'
     Write-Host ' 0. Exit'
 }
 
 function Read-MenuChoice {
     while ($true) {
-        $choice = Read-Host 'Choose an option [0-6]'
-        if ($choice -match '^[0-6]$') { return [int]$choice }
-        Write-Host 'Please enter a number between 0 and 6.' -ForegroundColor Yellow
+        $choice = Read-Host 'Choose an option [0-10]'
+        if ($choice -match '^(10|[0-9])$') { return [int]$choice }
+        Write-Host 'Please enter a number between 0 and 10.' -ForegroundColor Yellow
     }
 }
 
@@ -171,6 +207,7 @@ function Invoke-UpdateCheck {
 
     # Ignore the "N upgrades available." footer line when looking for packages
     $ids = Get-PackageIds ($output | Where-Object { ([string]$_) -notmatch 'upgrade' })
+    $ids = Get-UpdatableIds $ids   # drop exception-list apps (prints a notice)
     if ($ids.Count -eq 0) {
         Write-Host 'No updates found.' -ForegroundColor Green
         return $false
@@ -178,7 +215,7 @@ function Invoke-UpdateCheck {
 
     Write-Host 'Note: this accepts all package license agreements automatically.' -ForegroundColor Yellow
     if ((Read-Host 'Update all now? [Y/n]') -notmatch '^[nN]') {
-        Start-UpdateAll -SkipConfirm
+        Start-UpdateAll -SkipConfirm -Ids $ids
         return $false
     }
 
@@ -188,23 +225,37 @@ function Invoke-UpdateCheck {
 }
 
 function Start-UpdateAll {
-    param([switch]$SkipConfirm)
+    param([switch]$SkipConfirm, [string[]]$Ids)
     if (-not $SkipConfirm) {
         Write-Host 'Note: this accepts all package license agreements automatically.' -ForegroundColor Yellow
         if ((Read-Host 'Update ALL upgradable packages? [Y/n]') -match '^[nN]') { return }
     }
 
-    & winget upgrade --all --accept-source-agreements --accept-package-agreements | Out-Host
-    if ($LASTEXITCODE -eq 0) { Write-Host 'All updates finished.' -ForegroundColor Green }
-    else { Write-Host 'winget reported an error during the updates.' -ForegroundColor Yellow }
+    # Upgrade by ID (not --all) so exception-list apps are skipped
+    if (-not $Ids) {
+        $output = & winget upgrade --accept-source-agreements
+        $output | ForEach-Object { Write-Host ([string]$_) }
+        $Ids = Get-UpdatableIds (Get-PackageIds ($output | Where-Object { ([string]$_) -notmatch 'upgrade' }))
+        if ($Ids.Count -eq 0) {
+            Write-Host 'No updates found.' -ForegroundColor Green
+            return
+        }
+    }
+    Invoke-UpgradeFromIds $Ids | Out-Null
 }
 
 function Update-SpecificProgram {
     $selected = Resolve-PackageSelection (Read-Host 'Enter a name to search, or a full package ID')
     if (-not $selected) { return }
+    if ($SelfUpdating.Contains($selected)) {
+        Write-Host ('{0} is on the exception list: {1}.' -f $selected, $SelfUpdating[$selected]) -ForegroundColor DarkYellow
+        return
+    }
     if ((Read-Host "Upgrade '$selected' now? [y/N]") -notmatch '^[yY]') { return }
 
+    $script:KeepScreen = $true
     & winget upgrade --id $selected --exact --accept-source-agreements --accept-package-agreements
+    Add-SessionLog $selected $LASTEXITCODE
     if ($LASTEXITCODE -eq 0) { Write-Host "Upgrade of $selected finished." -ForegroundColor Green }
     else { Write-Host "winget reported an error for $selected." -ForegroundColor Yellow }
 }
@@ -242,6 +293,130 @@ function Remove-Pin {
     else { Write-Host "Could not unpin $selected. Check 'winget pin remove --help'." -ForegroundColor Yellow }
 }
 
+# ---------- exception list and session log ----------------------------
+
+# Splits IDs into updatable ones and exceptions; prints a notice for exceptions.
+function Get-UpdatableIds {
+    param([string[]]$Ids)
+    $skipped = @($Ids | Where-Object { $SelfUpdating.Contains($_) })
+    $todo    = @($Ids | Where-Object { -not $SelfUpdating.Contains($_) })
+    if ($skipped.Count -gt 0) {
+        Write-Host ''
+        Write-Host 'Skipped (exception list) - these update themselves:' -ForegroundColor DarkYellow
+        foreach ($s in $skipped) {
+            Write-Host ('  - {0}: {1}' -f $s, $SelfUpdating[$s]) -ForegroundColor DarkYellow
+        }
+        Write-Host ''
+    }
+    return ,$todo
+}
+
+function Add-SessionLog {
+    param([string]$Id, [int]$Code)
+    $status = if ($Code -eq 0) { 'OK' } else { 'FAILED (exit code {0})' -f $Code }
+    $script:SessionLog.Add(('{0}  {1}  {2}' -f (Get-Date -Format 'HH:mm:ss'), $Id, $status))
+}
+
+function Show-SessionLog {
+    if ($script:SessionLog.Count -eq 0) {
+        Write-Host 'No updates have been run in this session yet.' -ForegroundColor Yellow
+        return
+    }
+    Write-Host 'Updates run this session:' -ForegroundColor Cyan
+    foreach ($entry in $script:SessionLog) {
+        $color = if ($entry -match '  OK$') { 'Green' } else { 'Yellow' }
+        Write-Host ('  ' + $entry) -ForegroundColor $color
+    }
+}
+
+# Upgrades the given IDs one at a time and logs each result.
+function Invoke-UpgradeFromIds {
+    param([string[]]$Ids)
+    Write-Host ("Updating {0} package(s)..." -f $Ids.Count) -ForegroundColor Cyan
+    $script:KeepScreen = $true
+    $failed = @()
+    foreach ($id in $Ids) {
+        Write-Host ("--- {0} ---" -f $id) -ForegroundColor Cyan
+        & winget upgrade --id $id --exact --accept-source-agreements --accept-package-agreements | Out-Host
+        $code = $LASTEXITCODE
+        Add-SessionLog $id $code
+        if ($code -ne 0) {
+            Write-Host ("winget reported a problem for {0} (exit code {1})." -f $id, $code) -ForegroundColor Yellow
+            $failed += $id
+        }
+    }
+    if ($failed.Count -eq 0) { Write-Host 'All updates finished.' -ForegroundColor Green }
+    else { Write-Host ('Finished with problems: {0}' -f ($failed -join ', ')) -ForegroundColor Yellow }
+}
+
+# Rewrites the block between the BEGIN/END EXCEPTIONS markers in this file.
+# See the notes above the exception list before changing this function.
+function Save-ExceptionList {
+    if ([string]::IsNullOrWhiteSpace($PSCommandPath) -or -not (Test-Path -LiteralPath $PSCommandPath)) {
+        Write-Host 'Cannot save: the script file path is unknown. Change applies to this session only.' -ForegroundColor Yellow
+        return
+    }
+    try {
+        $text = [System.IO.File]::ReadAllText($PSCommandPath)
+        $nl = if ($text.Contains("`r`n")) { "`r`n" } else { "`n" }
+        $body = '$SelfUpdating = [ordered]@{' + $nl
+        foreach ($k in $SelfUpdating.Keys) {
+            $note = ([string]$SelfUpdating[$k]).Replace("'", "''")
+            $body += ("    '{0}' = '{1}'" -f $k, $note) + $nl
+        }
+        $body += '}' + $nl
+        $pattern = '(?s)(# BEGIN EXCEPTIONS[^\r\n]*\r?\n).*?(# END EXCEPTIONS)'
+        if ($text -notmatch $pattern) {
+            Write-Host 'Cannot save: BEGIN/END EXCEPTIONS markers were not found in the script.' -ForegroundColor Yellow
+            return
+        }
+        $evaluator = [System.Text.RegularExpressions.MatchEvaluator]{ param($m) $m.Groups[1].Value + $body + $m.Groups[2].Value }
+        $newText = [regex]::Replace($text, $pattern, $evaluator)
+        [System.IO.File]::WriteAllText($PSCommandPath, $newText, (New-Object System.Text.UTF8Encoding($true)))
+        Write-Host 'Exception list saved to the script.' -ForegroundColor Green
+    } catch {
+        Write-Host ("Could not save the exception list: {0}" -f $_.Exception.Message) -ForegroundColor Yellow
+    }
+}
+
+function Show-ExceptionList {
+    if ($SelfUpdating.Count -eq 0) {
+        Write-Host 'The exception list is empty.' -ForegroundColor Yellow
+        return
+    }
+    Write-Host 'Exception list (skipped by winget):' -ForegroundColor Cyan
+    foreach ($k in $SelfUpdating.Keys) {
+        Write-Host ('  - {0}: {1}' -f $k, $SelfUpdating[$k])
+    }
+}
+
+function Add-Exception {
+    $selected = Resolve-PackageSelection (Read-Host 'Enter a name to search, or a full package ID')
+    if (-not $selected) { return }
+    if ($SelfUpdating.Contains($selected)) {
+        Write-Host "$selected is already on the exception list." -ForegroundColor Yellow
+        return
+    }
+    $note = (Read-Host 'Note (Enter for default: updates itself inside the app)').Trim()
+    if ([string]::IsNullOrWhiteSpace($note)) { $note = 'updates itself inside the app' }
+    $SelfUpdating[$selected] = $note
+    Write-Host "Added $selected to the exception list." -ForegroundColor Green
+    Save-ExceptionList
+}
+
+function Remove-Exception {
+    if ($SelfUpdating.Count -eq 0) {
+        Write-Host 'The exception list is empty.' -ForegroundColor Yellow
+        return
+    }
+    Show-ExceptionList
+    $selected = Select-Package @($SelfUpdating.Keys)
+    if (-not $selected) { return }
+    $SelfUpdating.Remove($selected)
+    Write-Host "Removed $selected from the exception list." -ForegroundColor Green
+    Save-ExceptionList
+}
+
 # ---------- main loop --------------------------------------------------
 
 function Start-Menu {
@@ -249,19 +424,26 @@ function Start-Menu {
     while ($true) {
         Show-Header
         try {
-            switch (Read-MenuChoice) {
+            $choice = Read-MenuChoice
+            Clear-Host
+            switch ($choice) {
                 1 { if (Invoke-UpdateCheck) { Write-Host 'Bye!'; return } }
                 2 { Start-UpdateAll }
                 3 { Update-SpecificProgram }
                 4 { Show-PinList }
                 5 { Add-Pin }
                 6 { Remove-Pin }
+                7 { Show-SessionLog }
+                8 { Show-ExceptionList }
+                9 { Add-Exception }
+                10 { Remove-Exception }
                 0 { Write-Host 'Bye!'; return }
             }
         } catch {
             Write-Host ("Unexpected error: {0}" -f $_.Exception.Message) -ForegroundColor Red
         }
-        Read-Host 'Press Enter to return to the menu' | Out-Null
+        # After an update, skip the pause so its output stays above the menu
+        if (-not $script:KeepScreen) { Read-Host 'Press Enter to return to the menu' | Out-Null }
     }
 }
 
