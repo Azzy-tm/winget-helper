@@ -51,6 +51,12 @@ $SelfUpdating = [ordered]@{
 
 # ---------- helpers ----------------------------------------------------
 
+# Keeps the window open so error messages can be read.
+function Wait-BeforeClose {
+    param([string]$Message = 'Press Enter to close this window')
+    Read-Host $Message | Out-Null
+}
+
 function Test-WingetAvailable {
     if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
         Write-Host 'winget was not found. Install "App Installer" from the Microsoft Store first.' -ForegroundColor Red
@@ -86,29 +92,40 @@ function Test-PackageId {
 }
 
 # Reads the "Id" column of winget's table output using the header position.
+# Language-independent: finds the table via the '-----' separator line.
 function Get-PackageIds {
     param([object[]]$Lines)
+    $script:ParseFailed = $false
+    $sawTable = $false
     $found = [System.Collections.Generic.List[string]]::new()
     $start = -1; $end = -1; $inTable = $false
+    $prev = ''
 
     foreach ($line in $Lines) {
-        $text = ([string]$line).TrimEnd()
+        # drop spinner/progress text that precedes a carriage return
+        $text = (([string]$line) -split "`r")[-1].TrimEnd()
         if (-not $inTable) {
-            $idPos = $text.IndexOf(' Id ')
-            if ($text -match '^\s*Name\s' -and $idPos -ge 0) {
-                $start = $idPos + 1
-                $next = [regex]::Match($text.Substring($start + 2), '\S')
-                $end = if ($next.Success) { $start + 2 + $next.Index } else { -1 }
-                $inTable = $true
+            if ($text -match '^-{5,}\s*$') { $sawTable = $true }
+            if ($text -match '^-{5,}\s*$' -and $prev -match '\S\s+\S') {
+                $cols = [regex]::Matches($prev, '\S+')
+                if ($cols.Count -ge 2) {
+                    $start = $cols[1].Index
+                    $end = if ($cols.Count -ge 3) { $cols[2].Index } else { -1 }
+                    $inTable = $true
+                }
             }
+            $prev = $text
             continue
         }
-        if ([string]::IsNullOrWhiteSpace($text) -or $text -match '^-+$') { continue }
+        if ([string]::IsNullOrWhiteSpace($text)) { break }          # end of first table
         if ($text.Length -le $start) { continue }
+        if ($start -gt 0 -and -not [char]::IsWhiteSpace($text[$start - 1])) { continue }   # footer line, not a table row
         $len = if ($end -gt $start -and $text.Length -ge $end) { $end - $start } else { $text.Length - $start }
         $id = $text.Substring($start, $len).Trim()
         if ((Test-PackageId $id) -and -not $found.Contains($id)) { $found.Add($id) }
     }
+    # A table was shown but no IDs could be read: output format not understood
+    $script:ParseFailed = ($sawTable -and $found.Count -eq 0)
     return ,$found.ToArray()
 }
 
@@ -189,6 +206,7 @@ function Show-Header {
 function Read-MenuChoice {
     while ($true) {
         $choice = Read-Host 'Choose an option [0-10]'
+        if ($choice.Trim() -eq 'test') { return 'test' }   # hidden test mode
         if ($choice -match '^(10|[0-9])$') { return [int]$choice }
         Write-Host 'Please enter a number between 0 and 10.' -ForegroundColor Yellow
     }
@@ -205,8 +223,8 @@ function Invoke-UpdateCheck {
         return $false
     }
 
-    # Ignore the "N upgrades available." footer line when looking for packages
-    $ids = Get-PackageIds ($output | Where-Object { ([string]$_) -notmatch 'upgrade' })
+    $ids = Get-PackageIds $output
+    if ($script:ParseFailed) { Invoke-FallbackUpgrade; return $false }
     $ids = Get-UpdatableIds $ids   # drop exception-list apps (prints a notice)
     if ($ids.Count -eq 0) {
         Write-Host 'No updates found.' -ForegroundColor Green
@@ -235,7 +253,9 @@ function Start-UpdateAll {
     if (-not $Ids) {
         $output = & winget upgrade --accept-source-agreements
         $output | ForEach-Object { Write-Host ([string]$_) }
-        $Ids = Get-UpdatableIds (Get-PackageIds ($output | Where-Object { ([string]$_) -notmatch 'upgrade' }))
+        $parsed = Get-PackageIds $output
+        if ($script:ParseFailed) { Invoke-FallbackUpgrade; return }
+        $Ids = Get-UpdatableIds $parsed
         if ($Ids.Count -eq 0) {
             Write-Host 'No updates found.' -ForegroundColor Green
             return
@@ -254,9 +274,15 @@ function Update-SpecificProgram {
     if ((Read-Host "Upgrade '$selected' now? [y/N]") -notmatch '^[yY]') { return }
 
     $script:KeepScreen = $true
-    & winget upgrade --id $selected --exact --accept-source-agreements --accept-package-agreements
-    Add-SessionLog $selected $LASTEXITCODE
-    if ($LASTEXITCODE -eq 0) { Write-Host "Upgrade of $selected finished." -ForegroundColor Green }
+    Start-ProgressBar -Total 1
+    try {
+        $code = Invoke-WingetWithBar -WingetArgs @('upgrade', '--id', $selected, '--exact', '--accept-source-agreements', '--accept-package-agreements') -Name $selected -Index 1
+    } finally {
+        Stop-ProgressBar
+    }
+    Add-SessionLog $selected $code
+    if ($code -eq -1978335189) { Invoke-InstallFallback @($selected) }
+    elseif ($code -eq 0) { Write-Host "Upgrade of $selected finished." -ForegroundColor Green }
     else { Write-Host "winget reported an error for $selected." -ForegroundColor Yellow }
 }
 
@@ -302,7 +328,7 @@ function Get-UpdatableIds {
     $todo    = @($Ids | Where-Object { -not $SelfUpdating.Contains($_) })
     if ($skipped.Count -gt 0) {
         Write-Host ''
-        Write-Host 'Skipped (exception list) - these update themselves:' -ForegroundColor DarkYellow
+        Write-Host 'Skipped (exception list) - updated outside winget:' -ForegroundColor DarkYellow
         foreach ($s in $skipped) {
             Write-Host ('  - {0}: {1}' -f $s, $SelfUpdating[$s]) -ForegroundColor DarkYellow
         }
@@ -313,7 +339,7 @@ function Get-UpdatableIds {
 
 function Add-SessionLog {
     param([string]$Id, [int]$Code)
-    $status = if ($Code -eq 0) { 'OK' } else { 'FAILED (exit code {0})' -f $Code }
+    $status = if ($Code -eq 0) { 'OK' } elseif ($Code -eq -1978335189) { 'SKIPPED (upgrade not applicable)' } else { 'FAILED (exit code {0})' -f $Code }
     $script:SessionLog.Add(('{0}  {1}  {2}' -f (Get-Date -Format 'HH:mm:ss'), $Id, $status))
 }
 
@@ -329,24 +355,376 @@ function Show-SessionLog {
     }
 }
 
+# ---------- progress bar (bottom of the window) ------------------------
+
+$script:BarActive = $false
+$script:TestMode = $false   # hidden test mode: type 'test' at the menu
+$script:BarState = @{ Index = 1; Total = 1; Name = ''; Frac = 0.0; Speed = 0.0 }
+$SizeRegex = '(\d+(?:[.,]\d+)?)\s*(B|KB|MB|GB)\s*/\s*(\d+(?:[.,]\d+)?)\s*(B|KB|MB|GB)'
+
+function ConvertTo-Bytes {
+    param([string]$Number, [string]$Unit)
+    $n = [double]::Parse(($Number -replace ',', '.'), [System.Globalization.CultureInfo]::InvariantCulture)
+    switch ($Unit) {
+        'KB' { return $n * 1KB }
+        'MB' { return $n * 1MB }
+        'GB' { return $n * 1GB }
+        default { return $n }
+    }
+}
+
+function Format-Size {
+    param([double]$Bytes)
+    if ($Bytes -ge 1GB) { return ('{0:N1} GB' -f ($Bytes / 1GB)) }
+    if ($Bytes -ge 1MB) { return ('{0:N1} MB' -f ($Bytes / 1MB)) }
+    return ('{0:N0} KB' -f ($Bytes / 1KB))
+}
+
+# Draws the bar on the last visible row of the window and puts the cursor back.
+function Update-ProgressBar {
+    if (-not $script:BarActive) { return }
+    try {
+        $w = [Console]::WindowWidth - 1
+        $bottom = [Console]::WindowTop + [Console]::WindowHeight - 1
+        $s = $script:BarState
+        $overall = (($s.Index - 1) + $s.Frac) / $s.Total
+        $overall = [math]::Max(0.0, [math]::Min(1.0, $overall))
+        $barWidth = 20
+        $filled = [int][math]::Floor($overall * $barWidth)
+        $bar = ([string][char]0x2588) * $filled + ([string][char]0x2591) * ($barWidth - $filled)
+        $speed = if ($s.Speed -gt 0) { (Format-Size $s.Speed) + '/s' } else { '--' }
+        $line = '{0} {1,3}%  Package {2}/{3}  Speed {4}  {5}' -f $bar, [int][math]::Floor($overall * 100), $s.Index, $s.Total, $speed, $s.Name
+        if ($line.Length -gt $w) { $line = $line.Substring(0, $w) } else { $line = $line.PadRight($w) }
+        $x = [Console]::CursorLeft; $y = [Console]::CursorTop
+        $old = [Console]::ForegroundColor
+        [Console]::SetCursorPosition(0, $bottom)
+        [Console]::ForegroundColor = [ConsoleColor]::Cyan
+        [Console]::Write($line)
+        [Console]::ForegroundColor = $old
+        [Console]::SetCursorPosition($x, $y)
+    } catch { $script:BarActive = $false }
+}
+
+function Start-ProgressBar {
+    param([int]$Total)
+    $script:BarState = @{ Index = 1; Total = [math]::Max(1, $Total); Name = ''; Frac = 0.0; Speed = 0.0 }
+    try {
+        if ([Console]::IsOutputRedirected) { return }
+        [void][Console]::WindowHeight
+        $script:BarActive = $true
+    } catch { $script:BarActive = $false }
+    Update-ProgressBar
+}
+
+function Stop-ProgressBar {
+    if (-not $script:BarActive) { return }
+    $script:BarActive = $false
+    try {
+        $bottom = [Console]::WindowTop + [Console]::WindowHeight - 1
+        $x = [Console]::CursorLeft; $y = [Console]::CursorTop
+        [Console]::SetCursorPosition(0, $bottom)
+        [Console]::Write(' ' * ([Console]::WindowWidth - 1))
+        [Console]::SetCursorPosition($x, $y)
+    } catch { }
+}
+
+# Writes a line above the bar (the bar row is cleared first if the cursor is on it).
+function Write-BarLine {
+    param([string]$Text, [string]$Color = 'Gray')
+    if ($script:BarActive) {
+        try {
+            $bottom = [Console]::WindowTop + [Console]::WindowHeight - 1
+            if ([Console]::CursorTop -ge $bottom) {
+                [Console]::SetCursorPosition(0, $bottom)
+                [Console]::Write(' ' * ([Console]::WindowWidth - 1))
+                [Console]::SetCursorPosition(0, $bottom)
+            }
+        } catch { $script:BarActive = $false }
+    }
+    Write-Host $Text -ForegroundColor $Color
+    Update-ProgressBar
+}
+
+# Runs winget, shows its text output above the bar, and returns the exit code.
+# Speed comes from winget's "x MB / y MB" lines when it prints them. Otherwise it is
+# measured live from the growth of winget's download folder (%TEMP%\WinGet).
+function Invoke-WingetWithBar {
+    param([string[]]$WingetArgs, [string]$Name, [int]$Index)
+    $script:BarState.Index = $Index
+    $script:BarState.Name = $Name
+    $script:BarState.Frac = 0.0
+    $script:BarState.Speed = 0.0
+    Update-ProgressBar
+
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = 'cmd.exe'
+    $psi.Arguments = '/c winget ' + ($WingetArgs -join ' ') + ' 2>&1'
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+    $psi.CreateNoWindow = $true
+    if ($script:TestMode) {
+        # Test mode: run a fake "winget" instead of the real one
+        $psi.FileName = 'powershell.exe'
+        $encoded = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes((Get-TestScript $Name)))
+        $psi.Arguments = '-NoProfile -NonInteractive -EncodedCommand ' + $encoded
+    }
+
+    $winGetTemp = Join-Path ([System.IO.Path]::GetTempPath()) 'WinGet'
+    $getSize = {
+        if (Test-Path -LiteralPath $winGetTemp) {
+            [double](Get-ChildItem -LiteralPath $winGetTemp -Recurse -File -Force -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum
+        } else { 0.0 }
+    }
+    $pollBytes = & $getSize
+    $pollT = 0.0
+    $useOutputSpeed = $false
+
+    $p = [System.Diagnostics.Process]::Start($psi)
+    $sb = [System.Text.StringBuilder]::new()
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $lastBytes = -1.0; $lastT = 0.0; $lastDraw = 0
+
+    # Live speed from folder growth; dot-sourced so it can update the variables above.
+    $poll = {
+        $t = $sw.Elapsed.TotalSeconds
+        if ($useOutputSpeed -or ($t - $pollT) -lt 0.5) { return }
+        $size = & $getSize
+        if ($size -lt $pollBytes) {
+            $script:BarState.Speed = 0.0
+        } else {
+            $inst = ($size - $pollBytes) / ($t - $pollT)
+            $prevSpeed = $script:BarState.Speed
+            $script:BarState.Speed = if ($inst -le 0) { 0.0 } elseif ($prevSpeed -gt 0) { 0.7 * $prevSpeed + 0.3 * $inst } else { $inst }
+        }
+        $pollBytes = $size; $pollT = $t
+        Update-ProgressBar
+    }
+
+    $buf = New-Object char[] 4096
+    $reader = $p.StandardOutput
+    try {
+        $task = $reader.ReadAsync($buf, 0, $buf.Length)
+        while ($true) {
+            if (-not $task.Wait(200)) { . $poll; continue }   # no output right now: keep the speed live
+            $count = $task.Result
+            if ($count -le 0) { break }
+            for ($k = 0; $k -lt $count; $k++) {
+                $ch = $buf[$k]
+                if ($ch -ne "`r" -and $ch -ne "`n") { [void]$sb.Append($ch); continue }
+                $seg = $sb.ToString(); [void]$sb.Clear()
+                if ([string]::IsNullOrWhiteSpace($seg)) { continue }
+
+                $isProgress = $false
+                $m = [regex]::Match($seg, $SizeRegex)
+                if ($m.Success) {
+                    $isProgress = $true
+                    $useOutputSpeed = $true
+                    $cur = ConvertTo-Bytes $m.Groups[1].Value $m.Groups[2].Value
+                    $tot = ConvertTo-Bytes $m.Groups[3].Value $m.Groups[4].Value
+                    if ($tot -gt 0) { $script:BarState.Frac = [math]::Min(0.9, 0.9 * $cur / $tot) }
+                    $t = $sw.Elapsed.TotalSeconds
+                    if ($lastBytes -lt 0 -or $cur -lt $lastBytes) { $lastBytes = $cur; $lastT = $t }
+                    elseif (($t - $lastT) -ge 0.5) {
+                        $inst = ($cur - $lastBytes) / ($t - $lastT)
+                        $prevSpeed = $script:BarState.Speed
+                        $script:BarState.Speed = if ($prevSpeed -gt 0) { 0.7 * $prevSpeed + 0.3 * $inst } else { $inst }
+                        $lastBytes = $cur; $lastT = $t
+                    }
+                }
+                elseif ($seg -match '^\s*(\d{1,3})\s*%\s*$') {
+                    $isProgress = $true
+                    $script:BarState.Frac = [math]::Min(0.9, 0.9 * [int]$Matches[1] / 100)
+                }
+                elseif ($seg -match '^[\s\-\\|/]+$' -or $seg -match '[\u2588\u2591\u2592]') { $isProgress = $true }
+
+                if ($isProgress) {
+                    if (($sw.ElapsedMilliseconds - $lastDraw) -ge 150) { Update-ProgressBar; $lastDraw = $sw.ElapsedMilliseconds }
+                    continue
+                }
+                Write-BarLine $seg.TrimEnd()
+            }
+            . $poll
+            $task = $reader.ReadAsync($buf, 0, $buf.Length)
+        }
+    } finally {
+        $p.WaitForExit()
+    }
+    $code = $p.ExitCode
+    $script:BarState.Frac = 1.0
+    $script:BarState.Speed = 0.0
+    Update-ProgressBar
+    return $code
+}
+
+# ---------- test mode (type 'test' at the menu) ------------------------
+# Runs fake packages through the real progress bar and result handling.
+# Nothing is installed; the 'winget install' step is only printed.
+
+function Get-TestScript {
+    param([string]$Id)
+    switch ($Id) {
+        'Test.WithSizes' {
+            return @'
+$o = [Console]::Out
+$o.WriteLine('Found Test.WithSizes [Test.WithSizes] Version 2.0')
+$o.WriteLine('Downloading https://example.invalid/test.exe')
+for ($i = 1; $i -le 20; $i++) { $o.Write(("`r  {0:N1} MB / 10.0 MB" -f ($i * 0.5))); Start-Sleep -Milliseconds 500 }
+$o.WriteLine('')
+$o.WriteLine('Successfully verified installer hash')
+$o.WriteLine('Starting package install...')
+Start-Sleep -Seconds 2
+$o.WriteLine('Successfully installed')
+exit 0
+'@
+        }
+        'Test.NoSizes' {
+            return @'
+$o = [Console]::Out
+$dir = Join-Path ([System.IO.Path]::GetTempPath()) 'WinGet\Test.NoSizes.1.0'
+New-Item -ItemType Directory -Force -Path $dir | Out-Null
+$o.WriteLine('Found Test.NoSizes [Test.NoSizes] Version 2.0')
+$o.WriteLine('Downloading https://example.invalid/test.exe')
+$fs = [System.IO.File]::Create((Join-Path $dir 'installer.exe'))
+$chunk = New-Object byte[] 524288
+for ($i = 0; $i -lt 20; $i++) { $fs.Write($chunk, 0, $chunk.Length); $fs.Flush(); Start-Sleep -Milliseconds 500 }
+$fs.Close()
+$o.WriteLine('Successfully verified installer hash')
+$o.WriteLine('Starting package install...')
+Start-Sleep -Seconds 2
+Remove-Item -Recurse -Force $dir
+$o.WriteLine('Successfully installed')
+exit 0
+'@
+        }
+        'Test.NotApplicable' {
+            return @'
+$o = [Console]::Out
+$o.WriteLine('Found Test.NotApplicable [Test.NotApplicable] Version 2.0')
+$o.WriteLine('No applicable upgrade found.')
+$o.WriteLine('A newer package version is available in a configured source, but it does not apply to your system or requirements.')
+exit -1978335189
+'@
+        }
+        default {
+            return @'
+$o = [Console]::Out
+$o.WriteLine('Found Test.Fail [Test.Fail] Version 2.0')
+Start-Sleep -Seconds 1
+$o.WriteLine('Installer failed with exit code: 1603')
+exit 1
+'@
+        }
+    }
+}
+
+function Invoke-TestMode {
+    Write-Host 'TEST MODE: fake packages, nothing is installed.' -ForegroundColor Magenta
+    $script:TestMode = $true
+    try {
+        Invoke-UpgradeFromIds @('Test.WithSizes', 'Test.NoSizes', 'Test.NotApplicable', 'Test.Fail') | Out-Null
+    } finally {
+        $script:TestMode = $false
+    }
+}
+
+# Offers to put a package on the exception list (used when it cannot be updated by winget).
+function Invoke-ExceptionOffer {
+    param([string]$Id)
+    if ($SelfUpdating.Contains($Id)) { return }
+    if ((Read-Host "Add $Id to the exception list so it is skipped next time? [y/N]") -notmatch '^[yY]') { return }
+    $note = (Read-Host 'Note (Enter for default: needs a manual update, winget cannot do it)').Trim()
+    if ([string]::IsNullOrWhiteSpace($note)) { $note = 'needs a manual update, winget cannot do it' }
+    if ($script:TestMode) {
+        Write-Host ("TEST MODE: would add {0} to the exception list with note: {1}" -f $Id, $note) -ForegroundColor Magenta
+        return
+    }
+    $SelfUpdating[$Id] = $note
+    Write-Host "Added $Id to the exception list." -ForegroundColor Green
+    Save-ExceptionList
+}
+
+# Some apps (e.g. Hytale) report "upgrade not applicable" but update with 'winget install'.
+# Runs without the progress bar so the installer's own prompts are visible.
+function Invoke-InstallFallback {
+    param([string[]]$Ids)
+    foreach ($id in $Ids) {
+        Write-Host ''
+        Write-Host ("{0}: winget lists an update, but 'upgrade' says it does not apply to this system." -f $id) -ForegroundColor Yellow
+        Write-Host "Some apps update with 'winget install' instead. The installer may ask you questions." -ForegroundColor Yellow
+        if ((Read-Host "Run 'winget install' for $id now? [y/N]") -notmatch '^[yY]') { Invoke-ExceptionOffer $id; continue }
+        if ($script:TestMode) {
+            Write-Host ("TEST MODE: would run: winget install --id {0} --exact --accept-source-agreements --accept-package-agreements" -f $id) -ForegroundColor Magenta
+            Add-SessionLog ("{0} (install, simulated)" -f $id) 0
+            continue
+        }
+        $script:KeepScreen = $true
+        & winget install --id $id --exact --accept-source-agreements --accept-package-agreements
+        $code = $LASTEXITCODE
+        Add-SessionLog ("{0} (install)" -f $id) $code
+        if ($code -eq 0) { Write-Host "Install of $id finished." -ForegroundColor Green }
+        else {
+            Write-Host ("winget reported a problem for {0} (exit code {1})." -f $id, $code) -ForegroundColor Yellow
+            Invoke-ExceptionOffer $id
+        }
+    }
+}
+
 # Upgrades the given IDs one at a time and logs each result.
 function Invoke-UpgradeFromIds {
     param([string[]]$Ids)
     Write-Host ("Updating {0} package(s)..." -f $Ids.Count) -ForegroundColor Cyan
     $script:KeepScreen = $true
     $failed = @()
-    foreach ($id in $Ids) {
-        Write-Host ("--- {0} ---" -f $id) -ForegroundColor Cyan
-        & winget upgrade --id $id --exact --accept-source-agreements --accept-package-agreements | Out-Host
-        $code = $LASTEXITCODE
-        Add-SessionLog $id $code
-        if ($code -ne 0) {
-            Write-Host ("winget reported a problem for {0} (exit code {1})." -f $id, $code) -ForegroundColor Yellow
-            $failed += $id
+    $notApplicable = @()
+    $n = 0
+    Start-ProgressBar -Total $Ids.Count
+    try {
+        foreach ($id in $Ids) {
+            $n++
+            Write-BarLine ("--- {0} ---" -f $id) 'Cyan'
+            $code = Invoke-WingetWithBar -WingetArgs @('upgrade', '--id', $id, '--exact', '--accept-source-agreements', '--accept-package-agreements') -Name $id -Index $n
+            Add-SessionLog $id $code
+            if ($code -eq -1978335189) {
+                $notApplicable += $id   # offered 'winget install' after the bar is gone
+            }
+            elseif ($code -ne 0) {
+                Write-BarLine ("winget reported a problem for {0} (exit code {1})." -f $id, $code) 'Yellow'
+                $failed += $id
+            }
         }
+    } finally {
+        Stop-ProgressBar
     }
+    if ($notApplicable.Count -gt 0) { Invoke-InstallFallback $notApplicable }
     if ($failed.Count -eq 0) { Write-Host 'All updates finished.' -ForegroundColor Green }
     else { Write-Host ('Finished with problems: {0}' -f ($failed -join ', ')) -ForegroundColor Yellow }
+}
+
+# Used when the winget table could not be read (e.g. non-English output).
+function Invoke-FallbackUpgrade {
+    Write-Host ''
+    Write-Host 'Updates are available, but this script could not read the winget list.' -ForegroundColor Yellow
+    Write-Host 'Winget is probably running in a language or format the script does not understand.' -ForegroundColor Yellow
+    Write-Host 'Fallback: "winget upgrade --all". The exception list will be IGNORED during this run.' -ForegroundColor Yellow
+    Write-Host ''
+    Write-Host '  [A] Accept all agreements automatically and update everything'
+    Write-Host '  [M] Update everything, but accept agreements manually one by one'
+    Write-Host '  [N] Cancel'
+    $answer = Read-Host 'Choose [A/M/N]'
+
+    $wingetArgs = @('upgrade', '--all', '--accept-source-agreements')
+    switch -Regex ($answer) {
+        '^[aA]' { $wingetArgs += '--accept-package-agreements' }
+        '^[mM]' { }
+        default { return }
+    }
+
+    $script:KeepScreen = $true
+    & winget @wingetArgs | Out-Host
+    Add-SessionLog 'winget upgrade --all' $LASTEXITCODE
+    if ($LASTEXITCODE -eq 0) { Write-Host 'Fallback upgrade finished.' -ForegroundColor Green }
+    else { Write-Host ('winget reported a problem (exit code {0}).' -f $LASTEXITCODE) -ForegroundColor Yellow }
 }
 
 # Rewrites the block between the BEGIN/END EXCEPTIONS markers in this file.
@@ -420,10 +798,10 @@ function Remove-Exception {
 # ---------- main loop --------------------------------------------------
 
 function Start-Menu {
-    if (-not (Test-WingetAvailable)) { return }
+    if (-not (Test-WingetAvailable)) { Wait-BeforeClose; return }
     while ($true) {
-        Show-Header
         try {
+            Show-Header
             $choice = Read-MenuChoice
             Clear-Host
             switch ($choice) {
@@ -438,13 +816,33 @@ function Start-Menu {
                 9 { Add-Exception }
                 10 { Remove-Exception }
                 0 { Write-Host 'Bye!'; return }
+                'test' { Invoke-TestMode }
             }
         } catch {
             Write-Host ("Unexpected error: {0}" -f $_.Exception.Message) -ForegroundColor Red
+            Write-Host $_.InvocationInfo.PositionMessage -ForegroundColor Yellow
+            $script:KeepScreen = $false   # make sure the pause below runs
         }
         # After an update, skip the pause so its output stays above the menu
         if (-not $script:KeepScreen) { Read-Host 'Press Enter to return to the menu' | Out-Null }
     }
 }
 
-Start-Menu
+# ---------- entry point ------------------------------------------------
+
+$script:HadError = $false
+try {
+    Start-Menu
+}
+catch {
+    $script:HadError = $true
+    Write-Host ''
+    Write-Host '=== SCRIPT ERROR ===' -ForegroundColor Red
+    Write-Host ('Message : {0}' -f $_.Exception.Message) -ForegroundColor Red
+    Write-Host ('Type    : {0}' -f $_.Exception.GetType().FullName) -ForegroundColor Red
+    Write-Host ('Location: {0}' -f $_.InvocationInfo.PositionMessage) -ForegroundColor Yellow
+    Write-Host ('Stack   : {0}' -f $_.ScriptStackTrace) -ForegroundColor DarkGray
+}
+finally {
+    if ($script:HadError) { Wait-BeforeClose }
+}
