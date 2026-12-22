@@ -274,9 +274,12 @@ function Update-SpecificProgram {
     if ((Read-Host "Upgrade '$selected' now? [y/N]") -notmatch '^[yY]') { return }
 
     $script:KeepScreen = $true
+    Reset-DebugLog
+    Write-Host 'Looking up download size...' -ForegroundColor DarkGray
+    $size = Get-PackageDownloadSize $selected
     Start-ProgressBar -Total 1
     try {
-        $code = Invoke-WingetWithBar -WingetArgs @('upgrade', '--id', $selected, '--exact', '--accept-source-agreements', '--accept-package-agreements') -Name $selected -Index 1
+        $code = Invoke-WingetWithBar -WingetArgs @('upgrade', '--id', $selected, '--exact', '--accept-source-agreements', '--accept-package-agreements') -Name $selected -Index 1 -ExpectedSize $size
     } finally {
         Stop-ProgressBar
     }
@@ -359,8 +362,38 @@ function Show-SessionLog {
 
 $script:BarActive = $false
 $script:TestMode = $false   # hidden test mode: type 'test' at the menu
-$script:BarState = @{ Index = 1; Total = 1; Name = ''; Frac = 0.0; Speed = 0.0 }
+$script:BarState = @{ Index = 1; Total = 1; Name = ''; Frac = 0.0; Speed = 0.0; WriteSpeed = 0.0; Stage = ''; Weights = [double[]]@(1.0) }
+$script:RunSw = $null
+$script:DataDir = Join-Path $env:LOCALAPPDATA 'winget-helper'
+$script:DebugLogPath = Join-Path $script:DataDir 'debug.log'
+$script:HistoryPath = Join-Path $script:DataDir 'install-times.txt'
+$script:TestSizes = @{ 'Test.Small' = 5MB; 'Test.Large' = 20MB }
 $SizeRegex = '(\d+(?:[.,]\d+)?)\s*(B|KB|MB|GB)\s*/\s*(\d+(?:[.,]\d+)?)\s*(B|KB|MB|GB)'
+
+$UrlRegex = '(?i)https?://[^\s\]\)\[]+?\.(?:exe|msi|msix|msixbundle|appx|appxbundle|zip|7z|msp)(?:\?[^\s\]\)]*)?(?=$|[\s\]\)])'
+
+# Asks the download server how big the installer is (HEAD, then a 1-byte range request). 0 if unknown.
+function Get-RemoteSize {
+    param([string]$Url)
+    try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }
+    foreach ($mode in 'HEAD', 'RANGE') {
+        try {
+            $req = [System.Net.HttpWebRequest]::Create($Url)
+            $req.Timeout = 4000
+            $req.AllowAutoRedirect = $true
+            $req.UserAgent = 'winget-helper'
+            if ($mode -eq 'HEAD') { $req.Method = 'HEAD' } else { $req.Method = 'GET'; $req.AddRange(0, 0) }
+            $resp = $req.GetResponse()
+            try {
+                $len = [double]$resp.ContentLength
+                $cr = $resp.Headers['Content-Range']
+                if ($cr -and $cr -match '/(\d+)\s*$') { $len = [double]$Matches[1] }
+            } finally { $resp.Close() }
+            if ($len -gt 0) { return $len }
+        } catch { }
+    }
+    return 0.0
+}
 
 function ConvertTo-Bytes {
     param([string]$Number, [string]$Unit)
@@ -380,6 +413,97 @@ function Format-Size {
     return ('{0:N0} KB' -f ($Bytes / 1KB))
 }
 
+# ---------- debug log, install-time history, size lookup ---------------
+# The log (%LOCALAPPDATA%\winget-helper\debug.log) is rewritten on every update run.
+
+function Reset-DebugLog {
+    try {
+        if (-not (Test-Path -LiteralPath $script:DataDir)) { New-Item -ItemType Directory -Force -Path $script:DataDir | Out-Null }
+        Set-Content -LiteralPath $script:DebugLogPath -Value ('winget-helper debug log, started {0}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')) -Encoding UTF8
+    } catch { }
+}
+
+function Write-DebugLog {
+    param([string]$Message)
+    try {
+        Add-Content -LiteralPath $script:DebugLogPath -Value ('{0}  {1}' -f (Get-Date -Format 'HH:mm:ss.f'), $Message) -Encoding UTF8
+    } catch { }
+}
+
+# Remembered install durations (seconds) per package, used to pace the bar while an installer runs.
+function Get-InstallHistory {
+    $h = @{}
+    try {
+        if (Test-Path -LiteralPath $script:HistoryPath) {
+            foreach ($line in @(Get-Content -LiteralPath $script:HistoryPath)) {
+                $parts = ([string]$line) -split '\|'
+                if ($parts.Count -eq 2) {
+                    $h[$parts[0]] = [double]::Parse($parts[1], [System.Globalization.CultureInfo]::InvariantCulture)
+                }
+            }
+        }
+    } catch { }
+    return $h
+}
+
+function Save-InstallTime {
+    param([string]$Id, [double]$Seconds)
+    try {
+        if (-not (Test-Path -LiteralPath $script:DataDir)) { New-Item -ItemType Directory -Force -Path $script:DataDir | Out-Null }
+        $h = Get-InstallHistory
+        $new = if ($h.ContainsKey($Id)) { 0.5 * $h[$Id] + 0.5 * $Seconds } else { $Seconds }
+        $h[$Id] = [math]::Max(1.0, $new)
+        $out = foreach ($k in $h.Keys) { '{0}|{1}' -f $k, $h[$k].ToString('0.0', [System.Globalization.CultureInfo]::InvariantCulture) }
+        Set-Content -LiteralPath $script:HistoryPath -Value $out -Encoding UTF8
+    } catch { }
+}
+
+# Expected install time in seconds: remembered value, otherwise a guess from the installer size.
+function Get-InstallEstimate {
+    param([string]$Id, [double]$Size)
+    if (-not $script:TestMode) {
+        $h = Get-InstallHistory
+        if ($h.ContainsKey($Id) -and $h[$Id] -ge 2.0) { return [double]$h[$Id] }
+    }
+    return [math]::Min(120.0, 8.0 + $Size / 10MB)
+}
+
+# Download size of a package's installer: finds the installer URL in 'winget show' and asks the server. 0 = unknown.
+function Get-PackageDownloadSize {
+    param([string]$Id)
+    if ($script:TestMode) {
+        if ($script:TestSizes.ContainsKey($Id)) { return [double]$script:TestSizes[$Id] }
+        return 0.0
+    }
+    try {
+        $out = (& cmd.exe /c "winget show --id $Id --exact --accept-source-agreements 2>&1") -join "`n"
+        $m = [regex]::Match($out, $UrlRegex)
+        if (-not $m.Success) {
+            Write-DebugLog ('size lookup {0}: no installer URL found in winget show' -f $Id)
+            return 0.0
+        }
+        $size = Get-RemoteSize $m.Value
+        Write-DebugLog ('size lookup {0}: {1} -> {2} bytes' -f $Id, $m.Value, $size)
+        return [double]$size
+    } catch {
+        Write-DebugLog ('size lookup {0} failed: {1}' -f $Id, $_.Exception.Message)
+    }
+    return 0.0
+}
+
+# Share of the overall bar per package: its download size plus a fixed part for installing.
+function Get-PackageWeights {
+    param([double[]]$Sizes)
+    $known = @($Sizes | Where-Object { $_ -gt 0 })
+    $avg = if ($known.Count -gt 0) { ($known | Measure-Object -Average).Average } else { 50MB }
+    $w = New-Object 'double[]' $Sizes.Count
+    for ($i = 0; $i -lt $Sizes.Count; $i++) {
+        $base = if ($Sizes[$i] -gt 0) { $Sizes[$i] } else { $avg }
+        $w[$i] = $base + 10MB
+    }
+    return ,$w
+}
+
 # Draws the bar on the last visible row of the window and puts the cursor back.
 function Update-ProgressBar {
     if (-not $script:BarActive) { return }
@@ -387,13 +511,25 @@ function Update-ProgressBar {
         $w = [Console]::WindowWidth - 1
         $bottom = [Console]::WindowTop + [Console]::WindowHeight - 1
         $s = $script:BarState
-        $overall = (($s.Index - 1) + $s.Frac) / $s.Total
+        $weights = $s.Weights
+        $sumW = 0.0; $doneW = 0.0
+        for ($k = 0; $k -lt $weights.Count; $k++) {
+            $sumW += $weights[$k]
+            if ($k -lt ($s.Index - 1)) { $doneW += $weights[$k] }
+        }
+        $curW = if (($s.Index - 1) -lt $weights.Count) { $weights[$s.Index - 1] } else { 0.0 }
+        $overall = if ($sumW -gt 0) { ($doneW + $s.Frac * $curW) / $sumW } else { 0.0 }
         $overall = [math]::Max(0.0, [math]::Min(1.0, $overall))
         $barWidth = 20
         $filled = [int][math]::Floor($overall * $barWidth)
         $bar = ([string][char]0x2588) * $filled + ([string][char]0x2591) * ($barWidth - $filled)
         $speed = if ($s.Speed -gt 0) { (Format-Size $s.Speed) + '/s' } else { '--' }
-        $line = '{0} {1,3}%  Package {2}/{3}  Speed {4}  {5}' -f $bar, [int][math]::Floor($overall * 100), $s.Index, $s.Total, $speed, $s.Name
+        $wspeed = if ($s.WriteSpeed -gt 0) { (Format-Size $s.WriteSpeed) + '/s' } else { '--' }
+        $spin = '|', '/', '-', '\'
+        $sp = $spin[[math]::Abs([int][math]::Floor([Environment]::TickCount / 150)) % 4]
+        $el = if ($script:RunSw) { $script:RunSw.Elapsed } else { [TimeSpan]::Zero }
+        $elText = '{0}:{1:00}' -f [int][math]::Floor($el.TotalMinutes), $el.Seconds
+        $line = '{0} {1,3}% {2} {3}/{4} {5}  Speed {6}  Disk write {7}  {8}  {9}' -f $bar, [int][math]::Floor($overall * 100), $sp, $s.Index, $s.Total, $s.Stage, $speed, $wspeed, $elText, $s.Name
         if ($line.Length -gt $w) { $line = $line.Substring(0, $w) } else { $line = $line.PadRight($w) }
         $x = [Console]::CursorLeft; $y = [Console]::CursorTop
         $old = [Console]::ForegroundColor
@@ -406,8 +542,14 @@ function Update-ProgressBar {
 }
 
 function Start-ProgressBar {
-    param([int]$Total)
-    $script:BarState = @{ Index = 1; Total = [math]::Max(1, $Total); Name = ''; Frac = 0.0; Speed = 0.0 }
+    param([int]$Total, [double[]]$Weights)
+    $n = [math]::Max(1, $Total)
+    if (-not $Weights -or $Weights.Count -ne $n) {
+        $Weights = New-Object 'double[]' $n
+        for ($i = 0; $i -lt $n; $i++) { $Weights[$i] = 1.0 }
+    }
+    $script:BarState = @{ Index = 1; Total = $n; Name = ''; Frac = 0.0; Speed = 0.0; WriteSpeed = 0.0; Stage = ''; Weights = $Weights }
+    $script:RunSw = [System.Diagnostics.Stopwatch]::StartNew()
     try {
         if ([Console]::IsOutputRedirected) { return }
         [void][Console]::WindowHeight
@@ -445,15 +587,51 @@ function Write-BarLine {
     Update-ProgressBar
 }
 
+# Adds a sample (time, total bytes) and returns the average speed over the last few seconds.
+# Returns -1 while there is not enough data yet. Short pauses or bursts no longer show as 0.
+function Get-WindowSpeed {
+    param([System.Collections.Generic.List[object]]$Samples, [double]$T, [double]$Bytes, [double]$Window = 4.0)
+    $Samples.Add([pscustomobject]@{ T = $T; B = $Bytes })
+    while ($Samples.Count -gt 2 -and ($T - $Samples[0].T) -gt $Window) { $Samples.RemoveAt(0) }
+    $span = $T - $Samples[0].T
+    if ($span -lt 1.0) { return -1.0 }
+    return [math]::Max(0.0, ($Bytes - $Samples[0].B) / $span)
+}
+
+# Total bytes received on all network adapters so far (system-wide). Tracks a download closely (about +5% overhead).
+function Get-NetReceivedBytes {
+    try {
+        $r = @(Get-CimInstance -Query 'SELECT BytesReceivedPersec FROM Win32_PerfRawData_Tcpip_NetworkInterface' -ErrorAction Stop)
+        $sum = 0.0
+        foreach ($x in $r) { $sum += [double]$x.BytesReceivedPersec }
+        return $sum
+    } catch { }
+    return $null
+}
+
+# Total bytes written to all physical disks so far (system-wide). Locale-independent WMI class.
+# Includes writes by other programs, so the bar labels it "Disk write".
+function Get-DiskWriteBytes {
+    try {
+        $r = @(Get-CimInstance -Query "SELECT DiskWriteBytesPersec FROM Win32_PerfRawData_PerfDisk_PhysicalDisk WHERE Name='_Total'" -ErrorAction Stop)
+        if ($r.Count -gt 0) { return [double]$r[0].DiskWriteBytesPersec }
+    } catch { }
+    return 0.0
+}
+
 # Runs winget, shows its text output above the bar, and returns the exit code.
-# Speed comes from winget's "x MB / y MB" lines when it prints them. Otherwise it is
-# measured live from the growth of winget's download folder (%TEMP%\WinGet).
+# winget prints no progress when its output is captured, so progress is built from:
+#  - download: network bytes received since winget printed its download link, against the server's file size
+#  - install: elapsed time against the install time remembered from earlier runs (or a size-based guess)
 function Invoke-WingetWithBar {
-    param([string[]]$WingetArgs, [string]$Name, [int]$Index)
+    param([string[]]$WingetArgs, [string]$Name, [int]$Index, [double]$ExpectedSize = 0.0)
+    if ($script:TestMode -and $script:TestSizes.ContainsKey($Name)) { $ExpectedSize = [double]$script:TestSizes[$Name] }
     $script:BarState.Index = $Index
     $script:BarState.Name = $Name
     $script:BarState.Frac = 0.0
     $script:BarState.Speed = 0.0
+    $script:BarState.WriteSpeed = 0.0
+    $script:BarState.Stage = 'Starting'
     Update-ProgressBar
 
     $psi = New-Object System.Diagnostics.ProcessStartInfo
@@ -472,33 +650,107 @@ function Invoke-WingetWithBar {
 
     $winGetTemp = Join-Path ([System.IO.Path]::GetTempPath()) 'WinGet'
     $getSize = {
-        if (Test-Path -LiteralPath $winGetTemp) {
-            [double](Get-ChildItem -LiteralPath $winGetTemp -Recurse -File -Force -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum
-        } else { 0.0 }
+        # Size from an open handle: the directory entry of a file that is still being written is often stale.
+        # winget deletes its temp folder when it finishes, so enumeration can fail at any moment: return $null then.
+        try {
+            $total = 0.0
+            if (Test-Path -LiteralPath $winGetTemp) {
+                foreach ($f in @(Get-ChildItem -LiteralPath $winGetTemp -Recurse -File -Force -ErrorAction SilentlyContinue)) {
+                    $len = [double]$f.Length
+                    try {
+                        $fs = [System.IO.File]::Open($f.FullName, 'Open', 'Read', 'ReadWrite,Delete')
+                        try { $len = [double]$fs.Length } finally { $fs.Dispose() }
+                    } catch { }
+                    $total += $len
+                }
+            }
+            $total
+        } catch { $null }
     }
-    $pollBytes = & $getSize
+    # Download bytes: network counter for real runs (file sizes are not visible while winget writes the file);
+    # test mode uses the fake package's temp file instead, which is readable.
+    $getBytes = if ($script:TestMode) { $getSize } else { { Get-NetReceivedBytes } }
+    $overhead = if ($script:TestMode) { 1.0 } else { 1.04 }
+    $pollBytes = & $getBytes
+    if ($null -eq $pollBytes) { $pollBytes = 0.0 }
     $pollT = 0.0
-    $useOutputSpeed = $false
+    $target = 0.0; $smoothT = 0.0
+    $dlStartT = $null; $dlBase = 0.0; $dlTotal = $ExpectedSize; $dlCur = 0.0; $instStartT = $null
+    $installEst = Get-InstallEstimate $Name $ExpectedSize
+    $wPollT = 0.0; $drawT = 0.0; $logT = 0.0
+    $dlSamples = [System.Collections.Generic.List[object]]::new()
+    $wSamples = [System.Collections.Generic.List[object]]::new()
 
     $p = [System.Diagnostics.Process]::Start($psi)
     $sb = [System.Text.StringBuilder]::new()
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    $lastBytes = -1.0; $lastT = 0.0; $lastDraw = 0
+    Write-DebugLog ('{0}: started, expected download {1} bytes, install estimate {2:N0}s' -f $Name, $ExpectedSize, $installEst)
 
-    # Live speed from folder growth; dot-sourced so it can update the variables above.
+    # Called often (every 200 ms at least); dot-sourced so it can update the variables above.
     $poll = {
-        $t = $sw.Elapsed.TotalSeconds
-        if ($useOutputSpeed -or ($t - $pollT) -lt 0.5) { return }
-        $size = & $getSize
-        if ($size -lt $pollBytes) {
-            $script:BarState.Speed = 0.0
-        } else {
-            $inst = ($size - $pollBytes) / ($t - $pollT)
-            $prevSpeed = $script:BarState.Speed
-            $script:BarState.Speed = if ($inst -le 0) { 0.0 } elseif ($prevSpeed -gt 0) { 0.7 * $prevSpeed + 0.3 * $inst } else { $inst }
+        try {
+            $t = $sw.Elapsed.TotalSeconds
+            if (($t - $wPollT) -ge 1.0) {
+                $v = Get-WindowSpeed $wSamples $t (Get-DiskWriteBytes)
+                if ($v -ge 0) { $script:BarState.WriteSpeed = $v }
+                $wPollT = $t
+            }
+            if (($t - $pollT) -ge 0.25) {
+                $size = & $getBytes
+                if ($null -ne $size) {
+                    if ($size -lt $pollBytes) {
+                        $dlSamples.Clear()
+                        $script:BarState.Speed = 0.0
+                    } else {
+                        $v = Get-WindowSpeed $dlSamples $t $size 3.0
+                        if ($v -ge 0) { $script:BarState.Speed = $v / $overhead }
+                    }
+                    $pollBytes = $size
+                    if ($null -ne $dlStartT -and $null -ne $dlBase -and $null -eq $instStartT) {
+                        $dlCur = [math]::Max($dlCur, ($size - $dlBase) / $overhead)
+                    }
+                }
+                $pollT = $t
+            }
+
+            if ($null -eq $dlStartT) {
+                $f = [math]::Min(0.03, 0.002 * $t)
+                $stage = 'Preparing'
+            } elseif ($null -eq $instStartT) {
+                if ($dlTotal -gt 0 -and $null -ne $dlBase -and ($dlCur -gt 0 -or ($t - $dlStartT) -le 4.0)) {
+                    $ratio = [math]::Min(1.0, $dlCur / $dlTotal)
+                    $f = 0.02 + 0.68 * $ratio
+                    $stage = 'Downloading {0}%' -f [int][math]::Floor($ratio * 100)
+                    if ($ratio -ge 0.995 -and $script:BarState.Speed -lt 300KB) {
+                        $instStartT = $t
+                        Write-DebugLog ('{0}: download complete ({1} bytes seen), install phase starts' -f $Name, $dlCur)
+                    }
+                } else {
+                    # size or folder growth unknown: slowly rising estimate that stays below the install phase
+                    $f = 0.02 + 0.68 * (1.0 - [math]::Exp(-($t - $dlStartT) / 30.0))
+                    $stage = 'Downloading'
+                }
+            } else {
+                $x = ($t - $instStartT) / $installEst
+                $g = if ($x -le 1.0) { 0.9 * $x } else { 0.9 + 0.1 * (1.0 - [math]::Exp(-($x - 1.0) * 2.0)) }
+                $f = 0.70 + 0.27 * $g
+                $stage = 'Installing'
+            }
+            # the shown value glides toward the target instead of jumping
+            if ($f -gt $target) { $target = $f }
+            $dtS = $t - $smoothT; $smoothT = $t
+            $shown = $script:BarState.Frac
+            $script:BarState.Frac = $shown + ($target - $shown) * (1.0 - [math]::Exp(-$dtS / 0.5))
+            $script:BarState.Stage = $stage
+
+            if (($t - $drawT) -ge 0.2) { Update-ProgressBar; $drawT = $t }
+            if (($t - $logT) -ge 5.0) {
+                Write-DebugLog ('{0}: t={1:N0}s stage={2} seen={3:N0} total={4:N0} frac={5:N2} speed={6:N0} write={7:N0}' -f $Name, $t, $stage, $dlCur, $dlTotal, $script:BarState.Frac, $script:BarState.Speed, $script:BarState.WriteSpeed)
+                $logT = $t
+            }
+        } catch {
+            Write-DebugLog ('{0}: poll error: {1} (line {2})' -f $Name, $_.Exception.Message, $_.InvocationInfo.ScriptLineNumber)
         }
-        $pollBytes = $size; $pollT = $t
-        Update-ProgressBar
     }
 
     $buf = New-Object char[] 4096
@@ -506,7 +758,7 @@ function Invoke-WingetWithBar {
     try {
         $task = $reader.ReadAsync($buf, 0, $buf.Length)
         while ($true) {
-            if (-not $task.Wait(200)) { . $poll; continue }   # no output right now: keep the speed live
+            if (-not $task.Wait(200)) { . $poll; continue }   # no output right now: keep the bar live
             $count = $task.Result
             if ($count -le 0) { break }
             for ($k = 0; $k -lt $count; $k++) {
@@ -515,32 +767,24 @@ function Invoke-WingetWithBar {
                 $seg = $sb.ToString(); [void]$sb.Clear()
                 if ([string]::IsNullOrWhiteSpace($seg)) { continue }
 
-                $isProgress = $false
-                $m = [regex]::Match($seg, $SizeRegex)
-                if ($m.Success) {
-                    $isProgress = $true
-                    $useOutputSpeed = $true
-                    $cur = ConvertTo-Bytes $m.Groups[1].Value $m.Groups[2].Value
-                    $tot = ConvertTo-Bytes $m.Groups[3].Value $m.Groups[4].Value
-                    if ($tot -gt 0) { $script:BarState.Frac = [math]::Min(0.9, 0.9 * $cur / $tot) }
-                    $t = $sw.Elapsed.TotalSeconds
-                    if ($lastBytes -lt 0 -or $cur -lt $lastBytes) { $lastBytes = $cur; $lastT = $t }
-                    elseif (($t - $lastT) -ge 0.5) {
-                        $inst = ($cur - $lastBytes) / ($t - $lastT)
-                        $prevSpeed = $script:BarState.Speed
-                        $script:BarState.Speed = if ($prevSpeed -gt 0) { 0.7 * $prevSpeed + 0.3 * $inst } else { $inst }
-                        $lastBytes = $cur; $lastT = $t
+                # spinner and progress-bar lines are not shown (the bar at the bottom replaces them)
+                if ($seg -match '^[\s\-\\|/]+$' -or $seg -match '[\u2588\u2591\u2592]' -or $seg -match $SizeRegex -or $seg -match '^\s*\d{1,3}\s*%\s*$') { continue }
+
+                $tNow = $sw.Elapsed.TotalSeconds
+                if ($null -eq $dlStartT) {
+                    $um = [regex]::Match($seg, $UrlRegex)
+                    if ($um.Success) {
+                        $dlStartT = $tNow
+                        $dlBase = & $getBytes
+                        $dlCur = 0.0
+                        if ($dlTotal -le 0) { $dlTotal = Get-RemoteSize $um.Value }
+                        Write-DebugLog ('{0}: download link seen, total {1} bytes, byte counter base {2:N0}' -f $Name, $dlTotal, [double]$dlBase)
                     }
                 }
-                elseif ($seg -match '^\s*(\d{1,3})\s*%\s*$') {
-                    $isProgress = $true
-                    $script:BarState.Frac = [math]::Min(0.9, 0.9 * [int]$Matches[1] / 100)
-                }
-                elseif ($seg -match '^[\s\-\\|/]+$' -or $seg -match '[\u2588\u2591\u2592]') { $isProgress = $true }
-
-                if ($isProgress) {
-                    if (($sw.ElapsedMilliseconds - $lastDraw) -ge 150) { Update-ProgressBar; $lastDraw = $sw.ElapsedMilliseconds }
-                    continue
+                if ($null -eq $instStartT -and $seg -match '(?i)verified installer hash|starting package install') {
+                    $instStartT = $tNow
+                    if ($null -eq $dlStartT) { $dlStartT = $tNow }
+                    Write-DebugLog ('{0}: install phase starts (winget line: {1})' -f $Name, $seg.Trim())
                 }
                 Write-BarLine $seg.TrimEnd()
             }
@@ -551,8 +795,24 @@ function Invoke-WingetWithBar {
         $p.WaitForExit()
     }
     $code = $p.ExitCode
-    $script:BarState.Frac = 1.0
+    Write-DebugLog ('{0}: finished with exit code {1} after {2:N0}s' -f $Name, $code, $sw.Elapsed.TotalSeconds)
+    if ($code -eq 0 -and $null -ne $instStartT -and -not $script:TestMode) {
+        Save-InstallTime $Name ($sw.Elapsed.TotalSeconds - $instStartT)
+    }
     $script:BarState.Speed = 0.0
+    $script:BarState.WriteSpeed = 0.0
+    $script:BarState.Stage = 'Finishing'
+    $endSw = [System.Diagnostics.Stopwatch]::StartNew()
+    $lastE = 0.0
+    while ($script:BarState.Frac -lt 0.995 -and $endSw.Elapsed.TotalSeconds -lt 2.0) {
+        $nowE = $endSw.Elapsed.TotalSeconds
+        $script:BarState.Frac += (1.0 - $script:BarState.Frac) * (1.0 - [math]::Exp(-($nowE - $lastE) / 0.25))
+        $lastE = $nowE
+        Update-ProgressBar
+        Start-Sleep -Milliseconds 40
+    }
+    $script:BarState.Frac = 1.0
+    $script:BarState.Stage = 'Done'
     Update-ProgressBar
     return $code
 }
@@ -564,34 +824,40 @@ function Invoke-WingetWithBar {
 function Get-TestScript {
     param([string]$Id)
     switch ($Id) {
-        'Test.WithSizes' {
+        'Test.Small' {
+            # Like real winget with captured output: no progress lines, only a growing file in the temp folder
             return @'
 $o = [Console]::Out
-$o.WriteLine('Found Test.WithSizes [Test.WithSizes] Version 2.0')
-$o.WriteLine('Downloading https://example.invalid/test.exe')
-for ($i = 1; $i -le 20; $i++) { $o.Write(("`r  {0:N1} MB / 10.0 MB" -f ($i * 0.5))); Start-Sleep -Milliseconds 500 }
-$o.WriteLine('')
+$dir = Join-Path ([System.IO.Path]::GetTempPath()) 'WinGet\Test.Small.1.0'
+New-Item -ItemType Directory -Force -Path $dir | Out-Null
+$o.WriteLine('Found Test.Small [Test.Small] Version 2.0')
+$o.WriteLine('Downloading https://example.invalid/small.exe')
+$fs = New-Object System.IO.FileStream((Join-Path $dir 'installer.exe'), [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::Read)
+$chunk = New-Object byte[] 1048576
+for ($i = 0; $i -lt 5; $i++) { $fs.Write($chunk, 0, $chunk.Length); $fs.Flush(); Start-Sleep -Seconds 1 }
+$fs.Close()
 $o.WriteLine('Successfully verified installer hash')
 $o.WriteLine('Starting package install...')
-Start-Sleep -Seconds 2
+Start-Sleep -Seconds 6
+Remove-Item -Recurse -Force $dir
 $o.WriteLine('Successfully installed')
 exit 0
 '@
         }
-        'Test.NoSizes' {
+        'Test.Large' {
             return @'
 $o = [Console]::Out
-$dir = Join-Path ([System.IO.Path]::GetTempPath()) 'WinGet\Test.NoSizes.1.0'
+$dir = Join-Path ([System.IO.Path]::GetTempPath()) 'WinGet\Test.Large.1.0'
 New-Item -ItemType Directory -Force -Path $dir | Out-Null
-$o.WriteLine('Found Test.NoSizes [Test.NoSizes] Version 2.0')
-$o.WriteLine('Downloading https://example.invalid/test.exe')
-$fs = [System.IO.File]::Create((Join-Path $dir 'installer.exe'))
-$chunk = New-Object byte[] 524288
+$o.WriteLine('Found Test.Large [Test.Large] Version 2.0')
+$o.WriteLine('Downloading https://example.invalid/large.exe')
+$fs = New-Object System.IO.FileStream((Join-Path $dir 'installer.exe'), [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::Read)
+$chunk = New-Object byte[] 1048576
 for ($i = 0; $i -lt 20; $i++) { $fs.Write($chunk, 0, $chunk.Length); $fs.Flush(); Start-Sleep -Milliseconds 500 }
 $fs.Close()
 $o.WriteLine('Successfully verified installer hash')
 $o.WriteLine('Starting package install...')
-Start-Sleep -Seconds 2
+Start-Sleep -Seconds 10
 Remove-Item -Recurse -Force $dir
 $o.WriteLine('Successfully installed')
 exit 0
@@ -622,7 +888,7 @@ function Invoke-TestMode {
     Write-Host 'TEST MODE: fake packages, nothing is installed.' -ForegroundColor Magenta
     $script:TestMode = $true
     try {
-        Invoke-UpgradeFromIds @('Test.WithSizes', 'Test.NoSizes', 'Test.NotApplicable', 'Test.Fail') | Out-Null
+        Invoke-UpgradeFromIds @('Test.Small', 'Test.Large', 'Test.NotApplicable', 'Test.Fail') | Out-Null
     } finally {
         $script:TestMode = $false
     }
@@ -678,12 +944,20 @@ function Invoke-UpgradeFromIds {
     $failed = @()
     $notApplicable = @()
     $n = 0
-    Start-ProgressBar -Total $Ids.Count
+    Reset-DebugLog
+    Write-Host 'Looking up download sizes...' -ForegroundColor DarkGray
+    $sizes = New-Object 'double[]' $Ids.Count
+    for ($i = 0; $i -lt $Ids.Count; $i++) {
+        $sizes[$i] = Get-PackageDownloadSize $Ids[$i]
+        $label = if ($sizes[$i] -gt 0) { Format-Size $sizes[$i] } else { 'size unknown' }
+        Write-Host ('  {0}: {1}' -f $Ids[$i], $label) -ForegroundColor DarkGray
+    }
+    Start-ProgressBar -Total $Ids.Count -Weights (Get-PackageWeights $sizes)
     try {
         foreach ($id in $Ids) {
             $n++
             Write-BarLine ("--- {0} ---" -f $id) 'Cyan'
-            $code = Invoke-WingetWithBar -WingetArgs @('upgrade', '--id', $id, '--exact', '--accept-source-agreements', '--accept-package-agreements') -Name $id -Index $n
+            $code = Invoke-WingetWithBar -WingetArgs @('upgrade', '--id', $id, '--exact', '--accept-source-agreements', '--accept-package-agreements') -Name $id -Index $n -ExpectedSize ($sizes[$n - 1])
             Add-SessionLog $id $code
             if ($code -eq -1978335189) {
                 $notApplicable += $id   # offered 'winget install' after the bar is gone
